@@ -1,242 +1,191 @@
-# pico-faces on Ethos-U85 with ExecuTorch: hackathon guide
+# Alif Industrial Automated Optical Inspection (AOI)
 
-The Arm ExecuTorch example, on its `hackathon` branch: a generative model on
-a microcontroller. [pico-faces](https://github.com/cpldcpu/pico-faces) by
-cpldcpu, a latent diffusion transformer (2.5M parameters) with a small
-decoder, generates 128x128 faces; exported through ExecuTorch, every layer of
-it runs on the Ethos-U85 NPU while the Cortex-M drives the sampling loop. One
-CMSIS solution runs it on the **Alif Ensemble E8 DevKit** or the **Ensemble E8
-AI/ML AppKit** (Cortex-M55 HP core; the faces appear on the board's LCD, a new
-one per joystick press) and on the **Corstone-320 FVP**; you switch between
-them by target-type. The model is
-exported from PyTorch in three steps: the CMSIS-Toolbox describes the target,
-`create_ai_layer.py` turns that into the AI layer, the toolbox builds the
-application. This page takes you from an empty machine to a debug session on
-the board. Everything about the example itself is in
-[documentation/example.md](documentation/example.md).
+**On-device visual quality inspection on the Alif Ensemble E8**
 
-## 1. Host tools
+This project demonstrates an industrial automated optical inspection workflow
+running entirely on the edge. An OV5675 camera captures an image, a quantized
+MobileNetV2 model runs through ExecuTorch on the Arm Ethos-U85 NPU, and the
+Alif Ensemble E8 AppKit reports a simulated PASS or FAIL result on its display
+and LEDs.
 
-1. Install [VS Code](https://code.visualstudio.com/).
-2. Install the extensions **Keil Studio Pack** (`Arm.keil-studio-pack`, which
-   brings the CMSIS Solution extension 1.72.0 or newer with CMSIS-Toolbox
-   2.15) and **Python** (`ms-python.python`). Sign in with an
-   Arm account when Keil Studio asks; the free Keil MDK Community license is
-   enough.
-3. Nothing else by hand: when you open the project, the Arm Tools Environment
-   Manager offers to install the tools pinned in `vcpkg-configuration.json`
-   (CMSIS-Toolbox, Arm Compiler 6, GCC, CMake, Ninja, and on Linux and
-   Windows the Corstone-320 FVP; macOS runs it in Docker, see step 6). Accept.
-4. Optional: the **CMSIS Developer Assistant** extension lets an AI agent
-   (Claude Code or GitHub Copilot Chat) build, flash and debug the board
-   through an MCP server. Install it, install one of the agents, run
-   **CMSIS Developer Assistant: Configure Agents and Skills** from the command
-   palette and pick at least the `cmsis-debug-live` and `cmsis-help` skills.
+> [!IMPORTANT]
+> This is a hackathon demonstration, not a production inspection system. The
+> conveyor is simulated by moving objects or images in front of the camera,
+> and animal recognition is used as a proxy for acceptable parts. The project
+> has no motor, PLC, reject actuator, emergency-stop control, defect-trained
+> model, or measured industrial accuracy.
 
-## 2. Alif and SEGGER tools (board only)
+## Demo workflow
 
-1. **Alif SETOOLS** V1.110.00 or later (V1.112.00 is current) from the
-   [Alif software and tools page](https://alifsemi.com/support/software-tools/ensemble/)
-   (login required). Unpack it; on Linux and macOS make the tools executable
-   and install the Python packages its README lists. Add the root directory
-   (the one with `app-gen-toc` and `app-write-mram`) to your VS Code user
-   settings:
+The application starts in STOP mode and provides three touchscreen controls:
 
-   ```json
-   "alif.setools.root": "/absolute/path/to/setools"
-   ```
+| Control | On-board behavior | Simulated AOI behavior |
+| --- | --- | --- |
+| **SINGLE** | Classifies one frame and retains the result | Stop-and-inspect station |
+| **LIVE** | Repeatedly classifies incoming frames | Continuous conveyor inspection |
+| **STOP** | Stops new inference and clears the result LEDs | Paused inspection; not a safety stop |
 
-2. **SEGGER J-Link Software** V8.42 or later from
-   [segger.com](https://www.segger.com/downloads/jlink/). The board has an
-   on-board J-Link.
+The current UI displays **YES** or **NO**:
 
-## 3. Board
+| Display | Simulated result | Indicator |
+| --- | --- | --- |
+| **YES** | GOOD / PASS | Green LED |
+| **NO** | REJECT / FAIL | Red LED |
 
-- Connect a USB cable to **PRG USB** (USB-C in the corner of the DevKit,
-  Micro-USB on the AppKit). It powers the board and carries the J-Link and a
-  USB-to-UART bridge. Leave the other USB device connector unconnected.
-- DevKit: jumpers at their defaults, **JP5 on 1-2**, **JP7 on 3-4**. Never
-  move jumpers with power applied.
-- **SW4** (on both boards) selects what the UART bridge is connected to:
+The physical joystick remains available as a backup SINGLE trigger. An
+inference already in progress is not cancelled when STOP is selected.
 
-  | SW4 | Connected to | Used for |
-  |-----|--------------|----------|
-  | `SEUART` (default) | Secure Enclave UART | SETOOLS (step 5) |
-  | `UART2` (AppKit only, middle position) | Application UART2 | Not used here |
-  | `UART4` | Application UART4, 115200 8N1 | The example's console (step 6) |
+## How it works
 
-- With the board attached, run these once: in the SETOOLS directory
-  `updateSystemPackage -d` (SW4 on `SEUART`; picks the serial port, checks the
-  system firmware, offers to make the E8 the default target: answer yes), and
-  J-Link Commander (`JLinkExe`, `JLink.exe` on Windows), which updates the
-  on-board J-Link firmware and installs its serial-port drivers.
-
-## 4. Project
-
-```bash
-git clone https://github.com/Arm-Examples/CMSIS-Executorch.git
-cd CMSIS-Executorch
-git checkout hackathon
+```mermaid
+flowchart LR
+    Camera[OV5675 camera + ISP] --> Frame[224 x 224 RGB frame]
+    Frame --> Preview[LCD preview]
+    Frame --> Normalize[ImageNet normalization]
+    Normalize --> Model[MobileNetV2 via ExecuTorch]
+    Model --> NPU[Ethos-U85 NPU]
+    NPU --> Top3[Top-three ImageNet classes]
+    Top3 --> Rule[Animal allowlist rule]
+    Rule --> Result[YES / NO display and LEDs]
+    Touch[SINGLE / LIVE / STOP] --> Model
 ```
 
-Open the folder in VS Code and accept the tool activation and the pack
-installation (`PyTorch::ExecuTorch`, `AlifSemiconductor::Ensemble`, CMSIS).
-In the CMSIS view open **Manage Solution**, choose the target-type
-of your board, **DevKit-E8** or **AppKit-E8** (**SSE-320-U85** for the FVP),
-and click **Apply**.
+The network retains its original 1,000 ImageNet outputs. Firmware selects the
+top three classes and returns YES when any class is in the explicit animal or
+stuffed-animal allowlist (zero-based ImageNet IDs `0..397` and `850` for teddy
+bear). This is application postprocessing, not a retrained binary classifier or
+a calibrated confidence threshold.
 
-The model data is generated rather than committed, so a fresh checkout
-needs Python once before the first build:
+## Hardware and software
 
-1. **Terminal > Run Task > Setup Python virtual environment** (several GB of
-   PyTorch, takes a while; the **(uv)** variant of the task uses uv and can
-   download the Python version it asks for). It also downloads the
-   pico-faces checkpoints (about 60 MB, checked by SHA-256) into
-   `model/pico_faces/`.
-2. **Terminal > Run Task > Create AI layer** exports the model for the NPU
-   and writes `ai_layer/` (a few minutes). It reads
-   `cmsis-executorch.cbuild-mlops.yml`, which the CMSIS Solution extension
-   writes when it loads the solution (click **Build** once if the file is
-   missing). Run the task again after changing `model/model.py`.
+| Component | Role |
+| --- | --- |
+| Alif Ensemble E8 AI/ML AppKit, Cortex-M55 HP | Application platform |
+| OV5675 camera and ISP | Captures 224 x 224 RGB model input |
+| Arm Ethos-U85, 256-MAC configuration | Accelerates model inference |
+| ExecuTorch | Embedded model runtime |
+| GT911 touchscreen, LVGL, and LCD | Preview and inspection controls |
+| AppKit LEDs | PASS / FAIL indication |
 
-## 5. Prepare the board once
+Touch and camera share an I2C peripheral. The application overlay serializes
+access through the existing camera transport. The LCD enlarges and center-crops
+the preview for the 480 x 800 panel; the model still receives the original
+224 x 224 image.
 
-The Secure Enclave boots the M55 cores from a table of contents in MRAM; the
-debugger needs that table to point at a debug stub.
+## Model
 
-1. SW4 to **SEUART**, PRG USB attached.
-2. **Terminal > Run Task > Alif: Install M55_HP debug stubs (DevKit-E8, single core configuration)**,
-   or the **(AppKit-E8, ...)** task for the AppKit. Choose COM port
-   discovery (`-d`) the first time; SETOOLS remembers the port. The task
-   selects the board's part in SETOOLS (`tools-config -p 'E8
-   (AE822FA0E5597LS0) ...' -r A0` for the DevKit, `AE822FA0E5597BS0` for the
-   AppKit: the part goes into the table of contents,
-   and the Secure Enclave does not boot a table built for another part),
-   copies the configuration and stub from `.alif/` into the SETOOLS tree and
-   runs `app-gen-toc` and `app-write-mram`. If `app-write-mram` reports a
-   different revision of the board, answer `y`: only the part number decides
-   whether the table boots.
-3. SW4 to **UART4**.
+The included model is based on TorchVision MobileNetV2 with ImageNet-1K V2
+weights. It was calibrated with 60 natural photographs and exported with
+per-channel INT8 weights, per-tensor INT8 activations, the `ethos-u85-256`
+target, and the `Shared_Sram` memory configuration. The neural network was not
+fine-tuned.
 
-Repeat this after another project has reprogrammed the table.
+| Property | Value |
+| --- | --- |
+| File | `mv2_cal60_imagenet_v2_ethos-u85-256_shared_sram.pte` |
+| Size | 3,470,320 bytes |
+| SHA-256 | `f468ea2feae405abd7cfb9c0e95a7e9a357fd42698646846dba5ec081411ec7a` |
 
-## 6. Build, run, debug
+Four recorded sample images produced matching FP32, PT2E INT8, and TOSA INT8
+top-one predictions; three matched the expected top-one label. This is a smoke
+test, not an ImageNet benchmark or proof of compiled-NPU numerical parity. See
+[the model results](alif-industrial-aoi/model/RESULTS.md) for the evidence and
+its limitations.
 
-1. With SW4 on **UART4**, open the **Serial Monitor** panel on the PRG USB
-   port, 115200 baud.
-2. In the CMSIS view click **Build**, then **Debug** (or **Run**). Keil Studio
-   starts the J-Link GDB server over SWD, loads the image into MRAM and stops
-   at `main`; continue with F5. The console shows the Ethos-U banner, the
-   program and its two methods, the timings of the boot demo, the CRC of the
-   image, an ASCII preview of the face and the pass marker:
+## Try the demo
 
-   ```text
-   Ethos-U version info:
-       Arch:       v2.0.0
-       MACs/cc:    256
-       Cmd stream: v1
-   ExecuTorch pico-faces (m3_long_cfg, a16w8/a8w8): 2796016 byte program
-   Methods:
-     dit_step  2 input(s), 1 output(s), 16384 planned byte(s)
-     decode    1 input(s), 1 output(s), 245760 planned byte(s)
-   Generating: seed 3, 4 steps, class 1, w 4.0
-   Display: 480x800 RGB888 panel started
-     dit_step: 8 call(s), 68 ms total (8 ms each)
-     decode:   3 ms
-     total:    78 ms at 400 MHz (wall clock; not meaningful on the FVP)
-     dit_step: NPU 27132 kcycles, active 95%, MAC active 39%, 32 MAC/cycle, read 21279 kB on AXI0 + 0 kB on AXI1
-     decode:   NPU 1303 kcycles, active 50%, MAC active 37%, 83 MAC/cycle, read 434 kB on AXI0 + 0 kB on AXI1
-   Image: 128x128x3, CRC32 6b938c66
-     |::::::::.......  .    ..........|
-     |::::::::...........     .....   |
-     ...
-   Test_result: PASS
-   Interactive: send "G <seed> [k_steps] [class] [w]" (viewer/view_serial.py) or "I"
-   Joystick: left = one new image, right = start/stop continuous generation
+1. Boot the firmware and confirm that the camera preview and touch controls
+   appear. UART4 at 115200 baud can provide optional diagnostics.
+2. Present a teddy bear or a dog/cat image and select **SINGLE**. A YES/green
+   response occurs if an eligible animal class appears in the top three.
+3. Present a non-animal object such as a muffin or electric fan and select
+   **SINGLE**. A NO/red response occurs if the top three contain no eligible
+   class.
+4. Select **LIVE** and move the demonstration objects through the camera view
+   to simulate a continuous inspection line.
+5. Select **STOP** to pause new classifications while retaining the preview.
+
+Predictions depend on framing, lighting, and the object. These examples
+illustrate the interaction rather than guarantee a particular result.
+
+## Build and deploy
+
+The AOI application is distributed as an overlay for the
+[Alif ML Embedded Evaluation Kit](https://github.com/alifsemi/alif_ml-embedded-evaluation-kit)
+(MLEK), pinned to revision `d7c39929fe482c1ce17b7be03edfab1db03acf06`.
+It does **not** build from the inherited Pico Faces CMSIS solution at this
+repository's root.
+
+Start with the documentation in the project package:
+
+1. Follow [BUILD.md](alif-industrial-aoi/BUILD.md) to obtain the pinned MLEK
+   dependencies, apply the overlay, build with the included model, and deploy
+   with Alif SETOOLS.
+2. Verify the included PTE before building:
+
+   ```sh
+   shasum -a 256 alif-industrial-aoi/model/mv2_cal60_imagenet_v2_ethos-u85-256_shared_sram.pte
    ```
 
-   A face with guidance takes 78 ms: eight `dit_step` calls of 8.5 ms on the
-   NPU and a 3 ms decode. The same face appears on the LCD, scaled to
-   384 x 384 in the centre of the screen; it is bit for bit the image the FVP
-   produces. (The CRC depends on the exported program, which can differ
-   slightly between the machines that run **Create AI layer**.)
-3. Press the **SW2 joystick** to the left for a new face (the next seed; class
-   and guidance follow from it), to the right to generate faces back to back
-   until you press right again. Each one is reported on the console.
-4. Or request faces from the host with pico-faces' viewer (close the Serial
-   Monitor first, the viewer needs the port; in a clone of
-   [pico-faces](https://github.com/cpldcpu/pico-faces),
-   `pip install pyserial pillow`):
+3. Review [REPRODUCIBILITY.md](alif-industrial-aoi/REPRODUCIBILITY.md) for the
+   clean-build attempt and remaining validation work.
 
-   ```bash
-   python viewer/view_serial.py --port /dev/tty.usbmodemXXXX --seed 3 --steps 4 --class 1 --cfg 4 --show
-   ```
+### Reproduction status
 
-   Classes are 0 (female, neutral), 1 (female, smiling), 2 (male, neutral),
-   3 (male, smiling) and 4 (unconditional); `--cfg` is the guidance strength
-   (0 = plain), `--steps` 8, 4, 2 or 1.
-5. Set a breakpoint after `generate()` in `src/app_main.cpp` and inspect the
-   timings in `tm`, or ask the CMSIS Developer Assistant to do it: "Build for
-   the DevKit-E8, load it, break after the first generate() and show me the
-   NPU cycles per method."
+The exact calibrated PTE and the complete application overlay are included.
+The project author reports deploying the original working firmware with this
+model. A later clean-checkout attempt did not reach compilation because
+third-party dependency downloads failed, so a clean firmware rebuild has not
+yet been demonstrated. No newly built firmware or additional hardware test is
+claimed by this repository package.
 
-**FVP instead of the board:** choose the **SSE-320-U85** target-type and click
-**Run** or **Debug**; the same output appears in the terminal (a run takes a
-few minutes), and the image lands in `out/fvp_image.bin`.
-`python3 model/verify_export.py --compare out/fvp_image.bin <reference.png>`
-compares it with the host's rendering of the same seed (see
-[documentation/example.md](documentation/example.md)). On macOS, where Arm
-ships no FVP build, the FVP runs in Docker: set `model:` in the csolution's
-SSE-320-U85 target-set to `${workspaceFolder}/.vscode/fvp.sh`, copy
-`.vscode/launch.json.mac` to `.vscode/launch.json`, and keep Docker Desktop
-running (the first run builds the image, about 100 MB).
+The original 60 calibration images are not distributed. They are unnecessary
+when building with the included PTE, but they are required to reproduce the
+model export. Regenerated PTE files may not be byte-for-byte identical and must
+be validated independently.
 
-## 7. If something does not work
+## Repository layout
 
-- **J-Link connects but never stops at `main`:** either the table of contents
-  does not point at the debug stub or was built for another part, which the
-  Secure Enclave skips (repeat step 5), or the image cannot boot.
-  Look before reprogramming: in the debugger, read the vector table at
-  `0x80200000` and the fault registers (CFSR/HFSR); a PC of `0xEFFFFFFE` is a
-  lockup at reset, which an image linked to run from ITCM produces when the
-  code that copies it there is itself in ITCM.
-- **Debug hangs at "Connecting":** the target-set was switched to
-  `protocol: jtag`. Keep SWD: the generated load task blocks on JLinkExe's
-  JTAG-chain prompt, and the device stays in SWD mode after any SWD use
-  until it is power-cycled.
-- **No console output:** SW4 is still on `SEUART`, or the port was opened
-  before the switch was moved. Set `UART4` and reopen the port.
-- **Every SETOOLS tool prints `Revision is invalid!`:** SETOOLS stores the
-  selected part and revision in `utils/global-cfg.db`, and a
-  `tools-config -p` without `-r` (another project switching to an E7, for
-  example) keeps a revision the new part does not have. From then on even
-  `tools-config` refuses to run. The stub tasks of step 5 write their
-  board's part and revision into that file before they call `tools-config`,
-  so they recover by themselves; for SETOOLS commands of your own, set
-  `"Part#"` to `"E8 (AE822FA0E5597LS0) - 5.5 MRAM / 9.75 SRAM"` (DevKit) or
-  `"E8 (AE822FA0E5597BS0) - 5.5 MRAM / 9.75 SRAM"` (AppKit) and `"Revision"`
-  to `"A0"` there.
-- **`app-write-mram` gets no answer:** press reset while it waits, check SW4
-  is on `SEUART`, close any terminal holding the port.
-- **The build stops at `model_pte_data.inc is missing`:** the model data is
-  not committed; run the tasks **Setup Python virtual environment** and
-  **Create AI layer** (step 4).
-- **"`.venv` does not exist" or "`model/pico_faces/...` is missing":** run the
-  task **Setup Python virtual environment** first; it creates the
-  environment and downloads the checkpoints.
-- `.vscode/launch.json` is generated by the extension for the target-types
-  and is not committed; after **Apply** it has a J-Link entry for the
-  DevKit-E8 or the AppKit-E8. That is expected.
+The project-specific material is under `alif-industrial-aoi/`:
 
-## Read on
+| Path | Contents |
+| --- | --- |
+| `overlay/` | Adapted classifier, touchscreen/UI, LED, and model-export sources |
+| `patches/` | Supporting platform and LVGL changes |
+| `scripts/prepare.py` | Validates and applies the overlay to a clean MLEK checkout |
+| `config/appkit-e8.cmake` | AppKit E8 build settings and model hash check |
+| `model/` | Included PTE, provenance manifest, and validation results |
+| `deployment/` | SETOOLS image configuration template |
+| `dependencies.lock.json` | Pinned source and submodule revisions |
+| `source-manifest.json` | Submitted-source provenance |
+| `SHA256SUMS` | Package integrity checksums |
 
-- [documentation/example.md](documentation/example.md): the example, the
-  command-line flow, how the model is generated.
-- [board/DevKit-E8/README.md](board/DevKit-E8/README.md): the board layer,
-  memory map and RTE configuration.
-- [board/AppKit-E8/README.md](board/AppKit-E8/README.md): the AppKit-E8
-  layer and what differs from the DevKit.
-- [documentation/mlops-flow.md](documentation/mlops-flow.md): the `mlops:`
-  node and `*.cbuild-mlops.yml` in detail.
-- [documentation/pack-provenance.md](documentation/pack-provenance.md): where
-  the `PyTorch::ExecuTorch` pack comes from and how to move to a new version.
+The root-level CMSIS project files are inherited from the repository used
+during development and belong to a separate Pico Faces example. They are not
+the build entry point for this AOI application.
+
+## Limitations and next steps
+
+- The animal allowlist is a demonstration proxy, not a defect detector. False
+  GOOD and false REJECT decisions are possible.
+- The project does not measure or claim industrial inspection accuracy.
+- Touch input, preview, and repeated inference share embedded processing time;
+  STOP does not preempt an active inference.
+- There is no conveyor control, object tracking, localization, encoder
+  synchronization, or production safety integration.
+- A production-oriented version should use task-specific inspection data and a
+  validated detector or anomaly model, then integrate external control and
+  safety systems appropriate to the inspection cell.
+
+## Documentation and licensing
+
+- [Detailed project notes](alif-industrial-aoi/README.md)
+- [Build and deployment guide](alif-industrial-aoi/BUILD.md)
+- [Reproducibility status](alif-industrial-aoi/REPRODUCIBILITY.md)
+- [Model results](alif-industrial-aoi/model/RESULTS.md)
+
+The repository contains components under multiple licenses. Preserve the
+notices under [`alif-industrial-aoi/licenses/`](alif-industrial-aoi/licenses/)
+and review the model-licensing notes in
+[BUILD.md](alif-industrial-aoi/BUILD.md#model-licensing-status) before
+redistributing the included PTE.
